@@ -36,25 +36,79 @@ interface ClassWorkspaceProps {
 
 type ActiveTab = "campus" | "gemini" | "synthesis";
 
+type MediaStreamEvent =
+  | { type: "phase"; phase: string; message: string; percent?: number }
+  | { type: "ping" }
+  | { type: "done"; characters: number; parts: number }
+  | { type: "error"; message: string; status: number };
+
+interface MediaUploadResult {
+  status: number;
+  finalEvent: MediaStreamEvent | null;
+  errorBody: string;
+}
+
 /**
- * Sube el archivo como cuerpo crudo con XMLHttpRequest para poder mostrar el progreso real.
- * El navegador lo envía en streaming desde disco, sin cargar los GB en memoria.
+ * Sube el archivo como cuerpo crudo con XMLHttpRequest (progreso real de subida, sin cargar los GB
+ * en memoria) y lee en vivo el stream NDJSON con el estado del procesamiento del servidor.
  */
 function uploadMediaWithProgress(
   url: string,
   file: File,
-  onProgress: (percent: number) => void
-): Promise<{ status: number; body: string }> {
+  handlers: {
+    onUploadProgress: (percent: number) => void;
+    onEvent: (event: MediaStreamEvent) => void;
+  }
+): Promise<MediaUploadResult> {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
+    let consumed = 0;
+    let finalEvent: MediaStreamEvent | null = null;
+
+    const handleLine = (rawLine: string) => {
+      const line = rawLine.trim();
+      if (!line) return;
+      try {
+        const event = JSON.parse(line) as MediaStreamEvent;
+        if (event.type === "done" || event.type === "error") finalEvent = event;
+        handlers.onEvent(event);
+      } catch {
+        // Línea incompleta o ajena al protocolo: se ignora.
+      }
+    };
+
+    const consumeLines = (flushRemainder: boolean) => {
+      const text = xhr.responseText;
+      let newline = text.indexOf("\n", consumed);
+      while (newline !== -1) {
+        handleLine(text.slice(consumed, newline));
+        consumed = newline + 1;
+        newline = text.indexOf("\n", consumed);
+      }
+      if (flushRemainder && consumed < text.length) {
+        handleLine(text.slice(consumed));
+        consumed = text.length;
+      }
+    };
+
     xhr.open("POST", url);
     xhr.setRequestHeader("Content-Type", "application/octet-stream");
     xhr.upload.onprogress = (event) => {
       if (event.lengthComputable && event.total > 0) {
-        onProgress(Math.round((event.loaded / event.total) * 100));
+        handlers.onUploadProgress(Math.round((event.loaded / event.total) * 100));
       }
     };
-    xhr.onload = () => resolve({ status: xhr.status, body: xhr.responseText });
+    xhr.onprogress = () => {
+      if (xhr.status === 200) consumeLines(false);
+    };
+    xhr.onload = () => {
+      if (xhr.status === 200) {
+        consumeLines(true);
+        resolve({ status: 200, finalEvent, errorBody: "" });
+      } else {
+        resolve({ status: xhr.status, finalEvent: null, errorBody: xhr.responseText });
+      }
+    };
     xhr.onerror = () =>
       reject(new Error("Error de red durante la subida del archivo."));
     xhr.onabort = () => reject(new Error("La subida del archivo fue cancelada."));
@@ -142,7 +196,13 @@ export function ClassWorkspace({
   const [mediaFile, setMediaFile] = useState<File | null>(null);
   const [mediaProcessing, setMediaProcessing] = useState(false);
   const [mediaError, setMediaError] = useState<string | null>(null);
-  const [mediaUploadPct, setMediaUploadPct] = useState(0);
+  const [compressMedia, setCompressMedia] = useState(true);
+  const [mediaStatusText, setMediaStatusText] = useState<string | null>(null);
+  const [mediaStatusPct, setMediaStatusPct] = useState<number | null>(null);
+  const [mediaDone, setMediaDone] = useState<{
+    characters: number;
+    parts: number;
+  } | null>(null);
 
   async function loadDetail(preserveTab = false) {
     setLoading(true);
@@ -438,15 +498,12 @@ export function ClassWorkspace({
       setMediaError("Solo se permiten archivos .mp3 y .mp4.");
       return;
     }
-    if (mediaProvider === "groq" && extension !== "mp3") {
-      setMediaError("Groq/Whisper solo puede procesar archivos .mp3.");
-      return;
-    }
     if (file.size > 2 * 1024 * 1024 * 1024) {
       setMediaError("El archivo supera el límite de 2 GB.");
       return;
     }
     setMediaError(null);
+    setMediaDone(null);
     setMediaFile(file);
   }
 
@@ -463,41 +520,80 @@ export function ClassWorkspace({
 
     setMediaProcessing(true);
     setMediaError(null);
-    setMediaUploadPct(0);
+    setMediaDone(null);
+    setMediaStatusText("Subiendo archivo... 0%");
+    setMediaStatusPct(0);
+
     try {
       const query = new URLSearchParams({
         provider: mediaProvider,
         fileName: mediaFile.name,
+        compress: compressMedia ? "1" : "0",
       });
-      const { status, body } = await uploadMediaWithProgress(
+
+      const result = await uploadMediaWithProgress(
         `/api/classes/${classId}/media?${query.toString()}`,
         mediaFile,
-        setMediaUploadPct
+        {
+          onUploadProgress: (percent) => {
+            if (percent < 100) {
+              setMediaStatusText(`Subiendo archivo... ${percent}%`);
+              setMediaStatusPct(percent);
+            } else {
+              setMediaStatusText("Archivo recibido. Iniciando procesamiento...");
+              setMediaStatusPct(null);
+            }
+          },
+          onEvent: (event) => {
+            if (event.type !== "phase") return;
+            setMediaStatusText(
+              event.percent !== undefined
+                ? `${event.message} ${event.percent}%`
+                : event.message
+            );
+            setMediaStatusPct(event.percent ?? null);
+          },
+        }
       );
 
-      let data: { error?: string; markdown?: string } = {};
-      try {
-        data = JSON.parse(body) as typeof data;
-      } catch {
-        data = {};
-      }
-
-      if (status < 200 || status >= 300) {
-        setMediaError(
-          data.error ||
-            `No se pudo procesar el archivo multimedia (HTTP ${status}).`
-        );
+      if (result.status !== 200) {
+        let message = `No se pudo procesar el archivo multimedia (HTTP ${result.status}).`;
+        try {
+          const parsed = JSON.parse(result.errorBody) as { error?: string };
+          if (parsed.error) message = parsed.error;
+        } catch {
+          // Cuerpo no JSON: se deja el mensaje genérico.
+        }
+        setMediaError(message);
         await onClassUpdated();
         return;
       }
 
-      setRawGeminiMd(data.markdown ?? "");
-      setRawSavedHint(
-        "Apunte generado exhaustivamente y guardado automáticamente en SQLite."
-      );
-      setMediaFile(null);
-      await loadDetail(true);
-      await onClassUpdated();
+      const finalEvent = result.finalEvent;
+      if (!finalEvent) {
+        setMediaError(
+          "Se cortó la conexión antes de terminar. Si el servidor siguió procesando, la transcripción aparecerá al recargar la clase."
+        );
+        await loadDetail(true);
+        await onClassUpdated();
+        return;
+      }
+
+      if (finalEvent.type === "error") {
+        setMediaError(finalEvent.message);
+        await onClassUpdated();
+        return;
+      }
+
+      if (finalEvent.type === "done") {
+        setMediaFile(null);
+        await loadDetail(true);
+        await onClassUpdated();
+        setMediaDone({ characters: finalEvent.characters, parts: finalEvent.parts });
+        setRawSavedHint(
+          "Transcripción textual guardada como .md base en SQLite. No se sintetizó automáticamente."
+        );
+      }
     } catch (error) {
       setMediaError(
         error instanceof Error
@@ -506,6 +602,8 @@ export function ClassWorkspace({
       );
     } finally {
       setMediaProcessing(false);
+      setMediaStatusText(null);
+      setMediaStatusPct(null);
     }
   }
 
@@ -1178,7 +1276,8 @@ export function ClassWorkspace({
                     Procesamiento de Grabaciones
                   </h2>
                   <p className="text-xs text-zinc-400">
-                    Convierte grabaciones de clases en apuntes .md usando Gemini o Groq.
+                    Transcribe grabaciones de clases a un .md textual (sin resumir) con
+                    Gemini o Groq. La síntesis es un paso aparte.
                   </p>
                 </div>
 
@@ -1194,10 +1293,11 @@ export function ClassWorkspace({
                   <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
                     <div className="space-y-2">
                       <p className="text-xs font-medium text-zinc-200">
-                        Convertir grabación completa a apunte .md
+                        Transcribir grabación completa a .md textual
                       </p>
                       <p className="text-[11px] text-zinc-500">
-                        Arrastra un .mp3/.mp4 o selecciónalo. Procesamiento exhaustivo, sin omisiones.
+                        Arrastra un .mp3/.mp4 o selecciónalo. Transcripción literal y
+                        completa con marcas de tiempo [mm:ss], sin resumir ni omitir.
                       </p>
                       <input
                         ref={mediaInputRef}
@@ -1224,19 +1324,19 @@ export function ClassWorkspace({
                         <span>Modelo de procesamiento</span>
                         <select
                           value={mediaProvider}
+                          disabled={mediaProcessing}
                           onChange={(e) => {
-                            const next = e.target.value as "gemini" | "groq";
-                            setMediaProvider(next);
+                            setMediaProvider(e.target.value as "gemini" | "groq");
                             setMediaError(null);
-                            if (next === "groq" && mediaFile?.name.toLowerCase().endsWith(".mp4")) {
-                              setMediaFile(null);
-                              setMediaError("Groq/Whisper solo puede procesar archivos .mp3.");
-                            }
                           }}
                           className="block rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs text-zinc-100"
                         >
-                          <option value="gemini">Gemini · MP4/MP3 largo · 65.536 tokens</option>
-                          <option value="groq">Groq · MP3 · Whisper + GPT-OSS 120B</option>
+                          <option value="gemini">
+                            Gemini · MP4/MP3 · transcripción literal · 65.536 tokens
+                          </option>
+                          <option value="groq">
+                            Groq · Whisper large-v3-turbo · solo audio (sin LLM)
+                          </option>
                         </select>
                       </label>
                       <button
@@ -1250,33 +1350,82 @@ export function ClassWorkspace({
                         ) : (
                           <Sparkles className="h-3.5 w-3.5" />
                         )}
-                        {mediaProcessing ? "Procesando grabación..." : "Procesar y guardar"}
+                        {mediaProcessing ? "Procesando grabación..." : "Transcribir y guardar"}
                       </button>
                     </div>
                   </div>
-                  {mediaProcessing ? (
+
+                  <label className="mt-3 inline-flex cursor-pointer items-start gap-2 text-xs text-zinc-300">
+                    <input
+                      type="checkbox"
+                      checked={compressMedia}
+                      disabled={mediaProcessing}
+                      onChange={(e) => setCompressMedia(e.target.checked)}
+                      className="mt-0.5 rounded border-zinc-700 bg-zinc-950 accent-emerald-500"
+                    />
+                    <span>
+                      Comprimir multimedia automáticamente antes de procesar (recomendado
+                      para clases largas)
+                    </span>
+                  </label>
+                  {mediaProvider === "groq" ? (
+                    <p className="mt-1.5 text-[11px] text-zinc-500">
+                      Groq transcribe solo el audio: no captura lo escrito en el pizarrón
+                      ni las diapositivas (para eso usa Gemini con un .mp4).
+                    </p>
+                  ) : null}
+
+                  {mediaProcessing && mediaStatusText ? (
                     <div className="mt-3 space-y-1.5">
                       <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-800">
                         <div
-                          className="h-full rounded-full bg-sky-500 transition-all"
-                          style={{ width: `${mediaUploadPct}%` }}
+                          className={`h-full rounded-full bg-sky-500 transition-all ${
+                            mediaStatusPct === null ? "animate-pulse" : ""
+                          }`}
+                          style={{ width: `${mediaStatusPct ?? 100}%` }}
                         />
                       </div>
                       <p className="text-[11px] text-zinc-400">
-                        {mediaUploadPct < 100
-                          ? `Subiendo archivo... ${mediaUploadPct}%`
-                          : `Archivo recibido. Procesando con ${
-                              mediaProvider === "gemini"
-                                ? "Gemini"
-                                : "Groq (Whisper + GPT-OSS 120B)"
-                            }... puede tardar varios minutos; no cierres esta pestaña.`}
+                        {mediaStatusText}{" "}
+                        <span className="text-zinc-500">
+                          (puede tardar varios minutos; no cierres esta pestaña)
+                        </span>
                       </p>
                     </div>
                   ) : null}
+
                   {mediaError ? (
                     <p className="mt-3 rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-200">
                       {mediaError}
                     </p>
+                  ) : null}
+
+                  {mediaDone ? (
+                    <div className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-200">
+                      <span>
+                        Transcripción textual lista (
+                        {mediaDone.characters.toLocaleString()} caracteres) y guardada como
+                        .md base. No se sintetizó: decidí si la dejás así o la sintetizás.
+                      </span>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={downloadRawMarkdown}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/20"
+                        >
+                          <Download className="h-3.5 w-3.5" />
+                          Descargar .md
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setActiveTab("synthesis")}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-1.5 text-xs font-medium text-emerald-100 hover:bg-emerald-500/20"
+                        >
+                          <Sparkles className="h-3.5 w-3.5" />
+                          Ir a sintetizar (opción 3)
+                        </button>
+                      </div>
+                    </div>
                   ) : null}
                 </div>
               </div>
