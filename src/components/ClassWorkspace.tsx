@@ -36,6 +36,32 @@ interface ClassWorkspaceProps {
 
 type ActiveTab = "campus" | "gemini" | "synthesis";
 
+/**
+ * Sube el archivo como cuerpo crudo con XMLHttpRequest para poder mostrar el progreso real.
+ * El navegador lo envía en streaming desde disco, sin cargar los GB en memoria.
+ */
+function uploadMediaWithProgress(
+  url: string,
+  file: File,
+  onProgress: (percent: number) => void
+): Promise<{ status: number; body: string }> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", url);
+    xhr.setRequestHeader("Content-Type", "application/octet-stream");
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable && event.total > 0) {
+        onProgress(Math.round((event.loaded / event.total) * 100));
+      }
+    };
+    xhr.onload = () => resolve({ status: xhr.status, body: xhr.responseText });
+    xhr.onerror = () =>
+      reject(new Error("Error de red durante la subida del archivo."));
+    xhr.onabort = () => reject(new Error("La subida del archivo fue cancelada."));
+    xhr.send(file);
+  });
+}
+
 const MATERIAL_BADGE: Record<
   CampusMaterialItem["type"],
   { label: string; color: string }
@@ -116,6 +142,7 @@ export function ClassWorkspace({
   const [mediaFile, setMediaFile] = useState<File | null>(null);
   const [mediaProcessing, setMediaProcessing] = useState(false);
   const [mediaError, setMediaError] = useState<string | null>(null);
+  const [mediaUploadPct, setMediaUploadPct] = useState(0);
 
   async function loadDetail(preserveTab = false) {
     setLoading(true);
@@ -425,28 +452,58 @@ export function ClassWorkspace({
 
   async function processMediaFile() {
     if (!mediaFile) return;
+    if (
+      rawGeminiMd.trim() &&
+      !window.confirm(
+        "Ya hay un .md base para esta clase. Procesar la grabación lo va a reemplazar. ¿Continuar?"
+      )
+    ) {
+      return;
+    }
+
     setMediaProcessing(true);
     setMediaError(null);
+    setMediaUploadPct(0);
     try {
-      const form = new FormData();
-      form.append("file", mediaFile);
-      form.append("provider", mediaProvider);
-      const res = await fetch(`/api/classes/${classId}/media`, {
-        method: "POST",
-        body: form,
+      const query = new URLSearchParams({
+        provider: mediaProvider,
+        fileName: mediaFile.name,
       });
-      const data = await res.json();
-      if (!res.ok) {
-        setMediaError(data.error || "No se pudo procesar el archivo multimedia.");
+      const { status, body } = await uploadMediaWithProgress(
+        `/api/classes/${classId}/media?${query.toString()}`,
+        mediaFile,
+        setMediaUploadPct
+      );
+
+      let data: { error?: string; markdown?: string } = {};
+      try {
+        data = JSON.parse(body) as typeof data;
+      } catch {
+        data = {};
+      }
+
+      if (status < 200 || status >= 300) {
+        setMediaError(
+          data.error ||
+            `No se pudo procesar el archivo multimedia (HTTP ${status}).`
+        );
+        await onClassUpdated();
         return;
       }
-      setRawGeminiMd(data.markdown);
-      setRawSavedHint("Apunte generado exhaustivamente y guardado automáticamente en SQLite.");
+
+      setRawGeminiMd(data.markdown ?? "");
+      setRawSavedHint(
+        "Apunte generado exhaustivamente y guardado automáticamente en SQLite."
+      );
       setMediaFile(null);
       await loadDetail(true);
       await onClassUpdated();
     } catch (error) {
-      setMediaError(error instanceof Error ? error.message : "Error de red durante el procesamiento.");
+      setMediaError(
+        error instanceof Error
+          ? error.message
+          : "Error de red durante el procesamiento."
+      );
     } finally {
       setMediaProcessing(false);
     }
@@ -486,6 +543,159 @@ export function ClassWorkspace({
     .toLowerCase()
     .replace(/[^a-z0-9áéíóúñ]+/gi, "-")
     .replace(/^-|-$/g, "");
+
+  const hasSynthesisInput =
+    rawGeminiMd.trim().length > 0 || detail.materials.length > 0;
+
+  const renderSynthesisControls = () => (
+    <>
+      <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+        {/* Option A: Groq */}
+        <button
+          type="button"
+          onClick={() => handleProviderChange("groq")}
+          className={`rounded-xl border p-4 text-left transition ${
+            provider === "groq"
+              ? "border-emerald-500/60 bg-emerald-500/10"
+              : "border-zinc-800 bg-zinc-950/60 hover:border-zinc-700"
+          }`}
+        >
+          <div className="flex items-center justify-between">
+            <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-zinc-100">
+              <Zap className="h-3.5 w-3.5 text-amber-400" />
+              Opción A · Groq Free Tier (Alta velocidad)
+            </span>
+            <span
+              className={`text-[11px] ${
+                health?.env.hasGroqKey
+                  ? "text-emerald-400"
+                  : "text-red-400"
+              }`}
+            >
+              {health?.env.hasGroqKey ? "Key lista" : "Sin API key"}
+            </span>
+          </div>
+          <p className="mt-1.5 text-xs text-zinc-400">
+            Ideal para clases estándar. Soporta{" "}
+            <code className="font-mono text-zinc-300">
+              openai/gpt-oss-120b
+            </code>{" "}
+            y{" "}
+            <code className="font-mono text-zinc-300">
+              qwen/qwen3.8-27b
+            </code>
+            .
+          </p>
+        </button>
+
+        {/* Option B: Gemini */}
+        <button
+          type="button"
+          onClick={() => handleProviderChange("gemini")}
+          className={`rounded-xl border p-4 text-left transition ${
+            provider === "gemini"
+              ? "border-emerald-500/60 bg-emerald-500/10"
+              : "border-zinc-800 bg-zinc-950/60 hover:border-zinc-700"
+          }`}
+        >
+          <div className="flex items-center justify-between">
+            <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-zinc-100">
+              <Cpu className="h-3.5 w-3.5 text-sky-400" />
+              Opción B · Google AI Studio (Contexto largo)
+            </span>
+            <span
+              className={`text-[11px] ${
+                health?.env.hasGeminiKey
+                  ? "text-emerald-400"
+                  : "text-red-400"
+              }`}
+            >
+              {health?.env.hasGeminiKey ? "Key lista" : "Sin API key"}
+            </span>
+          </div>
+          <p className="mt-1.5 text-xs text-zinc-400">
+            Recomendado cuando el resumen + PDFs del campus superan el
+            límite de tokens por minuto de Groq.
+          </p>
+        </button>
+      </div>
+
+      {/* Model Selector + Run Button */}
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div className="flex flex-1 items-center gap-2">
+          <label className="text-xs font-medium text-zinc-400 shrink-0">
+            Modelo activo:
+          </label>
+          <select
+            value={model}
+            onChange={(e) => setModel(e.target.value)}
+            className="w-full max-w-sm rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs font-mono text-zinc-100 focus:border-emerald-500 focus:outline-none"
+          >
+            {modelsForProvider.map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.id} — {m.label}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        <button
+          type="button"
+          disabled={synthesizing || !hasSynthesisInput}
+          onClick={() => runSynthesis()}
+          className="inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-600 px-5 py-2.5 text-sm font-medium text-white transition hover:bg-emerald-500 disabled:opacity-50"
+        >
+          {synthesizing ? (
+            <>
+              <Loader2 className="h-4 w-4 animate-spin" />
+              Sintetizando...
+            </>
+          ) : (
+            <>
+              <Sparkles className="h-4 w-4" />
+              Sintetizar con Prioridades
+            </>
+          )}
+        </button>
+      </div>
+
+      {provider === "groq" && estimatedTotalTokens > 6500 ? (
+        <div className="flex items-center gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3.5 py-2 text-xs text-amber-200">
+          <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
+          <span>
+            El contexto acumulado (~{estimatedTotalTokens.toLocaleString()}{" "}
+            tokens) es extenso. Si Groq devuelve límite TPM/429, usa{" "}
+            <strong>Opción B (Gemini)</strong>.
+          </span>
+        </div>
+      ) : null}
+
+      {synthError ? (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-red-500/40 bg-red-500/10 px-4 py-3 text-xs text-red-200">
+          <div className="space-y-0.5">
+            <p className="font-medium">{synthError.message}</p>
+          </div>
+          {synthError.provider === "groq" &&
+          (synthError.code === "RATE_LIMIT" ||
+            synthError.code === "PAYLOAD_TOO_LARGE") ? (
+            <button
+              type="button"
+              onClick={() => runSynthesis("gemini", "gemini-3.5-flash")}
+              className="rounded-md bg-sky-500 px-3 py-1.5 text-xs font-medium text-zinc-950 hover:bg-sky-400"
+            >
+              Reintentar con Gemini 3.5 Flash
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+      {!hasSynthesisInput ? (
+        <p className="text-xs text-zinc-500">
+          Carga o genera el resumen .md base, o ingesta al menos un material del
+          campus, para poder sintetizar.
+        </p>
+      ) : null}
+    </>
+  );
 
   return (
     <div className="flex flex-1 flex-col overflow-hidden">
@@ -943,6 +1153,24 @@ export function ClassWorkspace({
                 </div>
               </div>
 
+              {/* Synthesis directly from the base .md */}
+              <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-5 space-y-4">
+                <div>
+                  <h2 className="text-sm font-semibold text-zinc-100">
+                    Sintetizar este .md con la Matriz de Prioridades
+                  </h2>
+                  <p className="text-xs text-zinc-400">
+                    Cruza el resumen base de arriba + {detail.materials.length}{" "}
+                    materiales del campus aplicando{" "}
+                    <code className="font-mono text-zinc-300">
+                      config/priorities.md
+                    </code>
+                    . El resultado se abre en la pestaña 3.
+                  </p>
+                </div>
+                {renderSynthesisControls()}
+              </div>
+
               {/* Media Processing */}
               <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1026,6 +1254,25 @@ export function ClassWorkspace({
                       </button>
                     </div>
                   </div>
+                  {mediaProcessing ? (
+                    <div className="mt-3 space-y-1.5">
+                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-800">
+                        <div
+                          className="h-full rounded-full bg-sky-500 transition-all"
+                          style={{ width: `${mediaUploadPct}%` }}
+                        />
+                      </div>
+                      <p className="text-[11px] text-zinc-400">
+                        {mediaUploadPct < 100
+                          ? `Subiendo archivo... ${mediaUploadPct}%`
+                          : `Archivo recibido. Procesando con ${
+                              mediaProvider === "gemini"
+                                ? "Gemini"
+                                : "Groq (Whisper + GPT-OSS 120B)"
+                            }... puede tardar varios minutos; no cierres esta pestaña.`}
+                      </p>
+                    </div>
+                  ) : null}
                   {mediaError ? (
                     <p className="mt-3 rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-200">
                       {mediaError}
@@ -1057,145 +1304,7 @@ export function ClassWorkspace({
                   </div>
                 </div>
 
-                <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                  {/* Option A: Groq */}
-                  <button
-                    type="button"
-                    onClick={() => handleProviderChange("groq")}
-                    className={`rounded-xl border p-4 text-left transition ${
-                      provider === "groq"
-                        ? "border-emerald-500/60 bg-emerald-500/10"
-                        : "border-zinc-800 bg-zinc-950/60 hover:border-zinc-700"
-                    }`}
-                  >
-                    <div className="flex items-center justify-between">
-                      <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-zinc-100">
-                        <Zap className="h-3.5 w-3.5 text-amber-400" />
-                        Opción A · Groq Free Tier (Alta velocidad)
-                      </span>
-                      <span
-                        className={`text-[11px] ${
-                          health?.env.hasGroqKey
-                            ? "text-emerald-400"
-                            : "text-red-400"
-                        }`}
-                      >
-                        {health?.env.hasGroqKey ? "Key lista" : "Sin API key"}
-                      </span>
-                    </div>
-                    <p className="mt-1.5 text-xs text-zinc-400">
-                      Ideal para clases estándar. Soporta{" "}
-                      <code className="font-mono text-zinc-300">
-                        openai/gpt-oss-120b
-                      </code>{" "}
-                      y{" "}
-                      <code className="font-mono text-zinc-300">
-                        qwen/qwen3.8-27b
-                      </code>
-                      .
-                    </p>
-                  </button>
-
-                  {/* Option B: Gemini */}
-                  <button
-                    type="button"
-                    onClick={() => handleProviderChange("gemini")}
-                    className={`rounded-xl border p-4 text-left transition ${
-                      provider === "gemini"
-                        ? "border-emerald-500/60 bg-emerald-500/10"
-                        : "border-zinc-800 bg-zinc-950/60 hover:border-zinc-700"
-                    }`}
-                  >
-                    <div className="flex items-center justify-between">
-                      <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-zinc-100">
-                        <Cpu className="h-3.5 w-3.5 text-sky-400" />
-                        Opción B · Google AI Studio (Contexto largo)
-                      </span>
-                      <span
-                        className={`text-[11px] ${
-                          health?.env.hasGeminiKey
-                            ? "text-emerald-400"
-                            : "text-red-400"
-                        }`}
-                      >
-                        {health?.env.hasGeminiKey ? "Key lista" : "Sin API key"}
-                      </span>
-                    </div>
-                    <p className="mt-1.5 text-xs text-zinc-400">
-                      Recomendado cuando el resumen + PDFs del campus superan el
-                      límite de tokens por minuto de Groq.
-                    </p>
-                  </button>
-                </div>
-
-                {/* Model Selector + Run Button */}
-                <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-                  <div className="flex flex-1 items-center gap-2">
-                    <label className="text-xs font-medium text-zinc-400 shrink-0">
-                      Modelo activo:
-                    </label>
-                    <select
-                      value={model}
-                      onChange={(e) => setModel(e.target.value)}
-                      className="w-full max-w-sm rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs font-mono text-zinc-100 focus:border-emerald-500 focus:outline-none"
-                    >
-                      {modelsForProvider.map((m) => (
-                        <option key={m.id} value={m.id}>
-                          {m.id} — {m.label}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-
-                  <button
-                    type="button"
-                    disabled={synthesizing}
-                    onClick={() => runSynthesis()}
-                    className="inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-600 px-5 py-2.5 text-sm font-medium text-white transition hover:bg-emerald-500 disabled:opacity-50"
-                  >
-                    {synthesizing ? (
-                      <>
-                        <Loader2 className="h-4 w-4 animate-spin" />
-                        Sintetizando...
-                      </>
-                    ) : (
-                      <>
-                        <Sparkles className="h-4 w-4" />
-                        Sintetizar con Prioridades
-                      </>
-                    )}
-                  </button>
-                </div>
-
-                {provider === "groq" && estimatedTotalTokens > 6500 ? (
-                  <div className="flex items-center gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3.5 py-2 text-xs text-amber-200">
-                    <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
-                    <span>
-                      El contexto acumulado (~{estimatedTotalTokens.toLocaleString()}{" "}
-                      tokens) es extenso. Si Groq devuelve límite TPM/429, usa{" "}
-                      <strong>Opción B (Gemini)</strong>.
-                    </span>
-                  </div>
-                ) : null}
-
-                {synthError ? (
-                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-red-500/40 bg-red-500/10 px-4 py-3 text-xs text-red-200">
-                    <div className="space-y-0.5">
-                      <p className="font-medium">{synthError.message}</p>
-                    </div>
-                    {synthError.provider === "groq" &&
-                    (synthError.code === "RATE_LIMIT" ||
-                      synthError.code === "PAYLOAD_TOO_LARGE") ? (
-                      <button
-                        type="button"
-                        onClick={() => runSynthesis("gemini", "gemini-3.5-flash")}
-                        className="rounded-md bg-sky-500 px-3 py-1.5 text-xs font-medium text-zinc-950 hover:bg-sky-400"
-                      >
-                        Reintentar con Gemini 3.5 Flash
-                      </button>
-                    ) : null}
-                  </div>
-                ) : null}
+                {renderSynthesisControls()}
               </div>
 
               {/* Synthesized Output Viewer */}

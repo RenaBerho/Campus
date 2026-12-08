@@ -1,6 +1,11 @@
 import { getGeminiApiKey } from "@/lib/env";
 import { parseRetryAfterSeconds, sleep } from "./retry";
 import {
+  isOutputCapError,
+  MAX_OUTPUT_TOKENS_REQUEST,
+  nextOutputCap,
+} from "./token-limits";
+import {
   type LlmCompletionInput,
   type LlmCompletionResult,
   LlmRouterError,
@@ -10,6 +15,7 @@ const GEMINI_BASE_URL =
   "https://generativelanguage.googleapis.com/v1beta/models";
 const MAX_RETRIES = 2;
 const MAX_AUTO_WAIT_SECONDS = 12;
+const MAX_CAP_DOWNGRADES = 4;
 
 interface GeminiApiResponse {
   candidates?: Array<{
@@ -44,6 +50,8 @@ export async function callGeminiGenerateContent(
   }
 
   let activeModel = input.model;
+  let outputCap = input.maxOutputTokens ?? 8192;
+  let capDowngrades = 0;
   const startedAt = Date.now();
 
   for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
@@ -66,7 +74,7 @@ export async function callGeminiGenerateContent(
         ],
         generationConfig: {
           temperature: input.temperature ?? 0.2,
-          maxOutputTokens: input.maxOutputTokens ?? 8192,
+          maxOutputTokens: outputCap,
         },
       }),
     });
@@ -116,6 +124,21 @@ export async function callGeminiGenerateContent(
     ) {
       activeModel = "gemini-3.5-flash-lite";
       continue;
+    }
+
+    if (
+      response.status === 400 &&
+      outputCap <= MAX_OUTPUT_TOKENS_REQUEST &&
+      isOutputCapError(errMsg) &&
+      capDowngrades < MAX_CAP_DOWNGRADES
+    ) {
+      const lowered = nextOutputCap(outputCap, errMsg);
+      if (lowered) {
+        outputCap = lowered;
+        capDowngrades++;
+        attempt--;
+        continue;
+      }
     }
 
     if (response.status === 401 || response.status === 403) {

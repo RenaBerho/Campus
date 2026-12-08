@@ -1,6 +1,11 @@
 import { getGroqApiKey } from "@/lib/env";
 import { parseRetryAfterSeconds, sleep } from "./retry";
 import {
+  isOutputCapError,
+  MAX_OUTPUT_TOKENS_REQUEST,
+  nextOutputCap,
+} from "./token-limits";
+import {
   type LlmCompletionInput,
   type LlmCompletionResult,
   LlmRouterError,
@@ -9,6 +14,7 @@ import {
 const GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions";
 const MAX_RETRIES = 2;
 const MAX_AUTO_WAIT_SECONDS = 12;
+const MAX_CAP_DOWNGRADES = 4;
 
 interface GroqApiResponse {
   choices?: Array<{
@@ -52,6 +58,8 @@ export async function callGroqChat(
   }
 
   const startedAt = Date.now();
+  let outputCap = input.maxOutputTokens ?? 4096;
+  let capDowngrades = 0;
 
   for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
     const response = await fetch(GROQ_CHAT_URL, {
@@ -67,7 +75,7 @@ export async function callGroqChat(
           { role: "user", content: input.userPrompt },
         ],
         temperature: input.temperature ?? 0.2,
-        max_completion_tokens: input.maxOutputTokens ?? 4096,
+        max_completion_tokens: outputCap,
       }),
     });
 
@@ -111,6 +119,22 @@ export async function callGroqChat(
         userMessage:
           "GROQ_API_KEY inválida o sin permisos. Verifica tu clave en .env.",
       });
+    }
+
+    if (
+      response.status === 400 &&
+      outputCap > 0 &&
+      outputCap <= MAX_OUTPUT_TOKENS_REQUEST &&
+      isOutputCapError(errMsg) &&
+      capDowngrades < MAX_CAP_DOWNGRADES
+    ) {
+      const lowered = nextOutputCap(outputCap, errMsg);
+      if (lowered) {
+        outputCap = lowered;
+        capDowngrades++;
+        attempt--;
+        continue;
+      }
     }
 
     if (response.status === 413 || isGroqPayloadTooLargeMessage(errMsg)) {
