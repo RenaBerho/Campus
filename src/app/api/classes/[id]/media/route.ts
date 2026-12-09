@@ -29,7 +29,7 @@ import {
 } from "@/lib/llm/token-limits";
 import { LlmRouterError } from "@/lib/llm/types";
 
-export const maxDuration = 900;
+export const maxDuration = 300;
 
 const TEMP_DIR_PREFIX = "ivancampus-media-";
 const STALE_TEMP_DIR_MS = 6 * 60 * 60 * 1000;
