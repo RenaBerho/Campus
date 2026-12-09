@@ -3,9 +3,14 @@ import type { NextConfig } from "next";
 const nextConfig: NextConfig = {
   cacheComponents: true,
   partialPrefetching: true,
-  // ffmpeg-static resuelve la ruta del binario con __dirname y fluent-ffmpeg hace requires
-  // dinámicos. Si Next los empaqueta dentro del bundle se rompen: hay que dejarlos como externos.
-  serverExternalPackages: ["ffmpeg-static", "fluent-ffmpeg"],
+  // Paquetes nativos / binarios que Next.js no debe empaquetar dentro del bundle.
+  serverExternalPackages: [
+    "@huggingface/transformers",
+    "onnxruntime-node",
+    "ffmpeg-static",
+    "fluent-ffmpeg",
+    "better-sqlite3",
+  ],
   experimental: {
     // Las grabaciones de clase pueden pesar varios GB; el proxy debe aceptar hasta 2 GB.
     proxyClientMaxBodySize: "2gb",

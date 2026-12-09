@@ -13,13 +13,14 @@ import {
   Plus,
   RefreshCw,
   Save,
+  Server,
   Sparkles,
   Trash2,
   Upload,
   Zap,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { LlmModelOption, LlmProviderId } from "@/lib/llm/types";
+import type { LlmProviderId } from "@/lib/llm/types";
 import type {
   CampusMaterialItem,
   ClassDetailResponse,
@@ -47,6 +48,97 @@ interface MediaUploadResult {
   finalEvent: MediaStreamEvent | null;
   errorBody: string;
 }
+
+/** Motores de transcripción del paso 1 (siempre literal, nunca resumen). */
+type MediaEngine = "whisper-small" | "whisper-base" | "groq" | "gemini";
+
+/** Modos de síntesis de la Fase 3 (paso opcional y manual). */
+type SynthesisMode = "local" | "cloud-long" | "cloud-fast";
+type SynthesisProvider = LlmProviderId | "ollama";
+
+interface ModelChoice {
+  id: string;
+  label: string;
+}
+
+interface OllamaInfo {
+  loading: boolean;
+  available: boolean;
+  baseUrl: string;
+  models: string[];
+  error?: string;
+}
+
+const MODE_PROVIDER: Record<SynthesisMode, SynthesisProvider> = {
+  local: "ollama",
+  "cloud-long": "gemini",
+  "cloud-fast": "groq",
+};
+
+const GEMINI_LONG_DEFAULT_MODEL = "gemini-3.5-flash-lite";
+const GROQ_FAST_DEFAULT_MODEL = "openai/gpt-oss-120b";
+const OLLAMA_FALLBACK_MODELS = ["llama3.1", "qwen2.5"];
+
+/** Tamaños de bloque que usa el servidor al dividir (solo para mostrar una estimación). */
+const LONG_CHUNK_CHARS = 90_000;
+const LOCAL_CHUNK_CHARS = 12_000;
+
+function providerToMode(provider: string): SynthesisMode {
+  if (provider === "ollama") return "local";
+  if (provider === "gemini") return "cloud-long";
+  return "cloud-fast";
+}
+
+const MEDIA_ENGINE_META: Record<
+  MediaEngine,
+  { label: string; description: string }
+> = {
+  "whisper-small": {
+    label: "Whisper Local · small · gratis, offline, sin límites",
+    description:
+      "Corre en tu equipo con @huggingface/transformers. Sin cuotas, sin límite de tokens ni de tamaño: transcribe la clase completa, de principio a fin, a .md literal. Solo audio (en un .mp4 usa la pista de audio). En CPU puede tardar tanto como la clase o más; la primera vez descarga el modelo.",
+  },
+  "whisper-base": {
+    label: "Whisper Local · base · más rápido, menor precisión",
+    description:
+      "Misma ejecución local y sin límites, pero con el modelo más liviano: bastante más veloz y menos preciso con vocabulario técnico. Solo audio.",
+  },
+  groq: {
+    label: "Groq · Whisper large-v3-turbo · nube gratuita, solo audio",
+    description:
+      "Muy rápido. Si el audio pesa más de 24 MB se divide en bloques de hasta 40 min y el texto literal se concatena en orden, sin pasar por ningún LLM. No captura lo escrito en el pizarrón ni las diapositivas.",
+  },
+  gemini: {
+    label: "Gemini 2.5 Flash · .mp4 con pizarrón y diapositivas",
+    description:
+      "Además del audio transcribe textualmente ecuaciones, gráficos y anotaciones visuales. Procesa el video por tramos de 30 min (00:00-30:00, 30:00-60:00, ...) con 65.536 tokens de salida por tramo y los une en orden.",
+  },
+};
+
+const SYNTHESIS_MODE_META: Array<{
+  mode: SynthesisMode;
+  title: string;
+  description: string;
+}> = [
+  {
+    mode: "local",
+    title: "Modo Local · Sin límite de tokens",
+    description:
+      "Ollama en tu equipo (llama3.1 / qwen2.5). Procesa el .md completo por secciones, gratis y sin cuotas de nube.",
+  },
+  {
+    mode: "cloud-long",
+    title: "Nube Largo · Sin recortes",
+    description:
+      "Gemini 2.5 Flash con chunking automático: divide el .md extenso en bloques y ensambla la síntesis completa sin perder el desarrollo técnico (P1/P2).",
+  },
+  {
+    mode: "cloud-fast",
+    title: "Nube Rápido · Con límite de tokens",
+    description:
+      "Groq Llama 3.3 70B. Ideal para clases cortas o apuntes medianos donde importa la velocidad máxima.",
+  },
+];
 
 /**
  * Sube el archivo como cuerpo crudo con XMLHttpRequest (progreso real de subida, sin cargar los GB
@@ -174,25 +266,31 @@ export function ClassWorkspace({
   const [manualText, setManualText] = useState("");
   const [savingManual, setSavingManual] = useState(false);
 
-  // Raw Gemini MD state
+  // Raw .md base state (transcripción literal; el nombre rawGeminiMd es el de la base de datos)
   const [rawGeminiMd, setRawGeminiMd] = useState("");
   const [savingRaw, setSavingRaw] = useState(false);
   const [rawSavedHint, setRawSavedHint] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Synthesis state
-  const [provider, setProvider] = useState<LlmProviderId>("groq");
-  const [model, setModel] = useState("openai/gpt-oss-120b");
+  // Synthesis state (Fase 3)
+  const [synthMode, setSynthMode] = useState<SynthesisMode>("cloud-fast");
+  const [model, setModel] = useState(GROQ_FAST_DEFAULT_MODEL);
   const [synthesizing, setSynthesizing] = useState(false);
   const [synthError, setSynthError] = useState<{
     message: string;
     code?: string;
     provider?: string;
   } | null>(null);
+  const [ollamaInfo, setOllamaInfo] = useState<OllamaInfo>({
+    loading: true,
+    available: false,
+    baseUrl: "http://localhost:11434",
+    models: [],
+  });
 
   // Media processing state
   const mediaInputRef = useRef<HTMLInputElement | null>(null);
-  const [mediaProvider, setMediaProvider] = useState<"gemini" | "groq">("gemini");
+  const [mediaEngine, setMediaEngine] = useState<MediaEngine>("whisper-small");
   const [mediaFile, setMediaFile] = useState<File | null>(null);
   const [mediaProcessing, setMediaProcessing] = useState(false);
   const [mediaError, setMediaError] = useState<string | null>(null);
@@ -203,6 +301,7 @@ export function ClassWorkspace({
     characters: number;
     parts: number;
   } | null>(null);
+
 
   async function loadDetail(preserveTab = false) {
     setLoading(true);
@@ -219,7 +318,7 @@ export function ClassWorkspace({
           "https://www.asignaturas.ing.unlp.edu.ar/"
       );
       if (data.class.synthesisProvider) {
-        setProvider(data.class.synthesisProvider);
+        setSynthMode(providerToMode(data.class.synthesisProvider));
       }
       if (data.class.synthesisModel) {
         setModel(data.class.synthesisModel);
@@ -255,7 +354,7 @@ export function ClassWorkspace({
             "https://www.asignaturas.ing.unlp.edu.ar/"
         );
         if (data.class.synthesisProvider) {
-          setProvider(data.class.synthesisProvider);
+          setSynthMode(providerToMode(data.class.synthesisProvider));
         }
         if (data.class.synthesisModel) {
           setModel(data.class.synthesisModel);
@@ -278,23 +377,80 @@ export function ClassWorkspace({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [classId]);
 
-  const modelsForProvider = useMemo<LlmModelOption[]>(() => {
-    const all = health?.models ?? [];
-    return all.filter((m) => m.provider === provider);
-  }, [health?.models, provider]);
+  // Consulta qué modelos hay instalados en Ollama cuando se elige el modo local.
+  useEffect(() => {
+    if (synthMode !== "local") return;
+    let active = true;
+    (async () => {
+      try {
+        const res = await fetch("/api/ollama/models");
+        const data = (await res.json()) as {
+          available: boolean;
+          baseUrl?: string;
+          models?: Array<{ id: string }>;
+          error?: string;
+        };
+        if (!active) return;
+        const names = (data.models ?? []).map((m) => m.id);
+        setOllamaInfo({
+          loading: false,
+          available: Boolean(data.available),
+          baseUrl: data.baseUrl ?? "http://localhost:11434",
+          models: names,
+          error: data.error,
+        });
+        if (names.length > 0) {
+          setModel((prev) => (names.includes(prev) ? prev : names[0]));
+        }
+      } catch {
+        if (!active) return;
+        setOllamaInfo((prev) => ({
+          ...prev,
+          loading: false,
+          available: false,
+          error: "No se pudo consultar a Ollama.",
+        }));
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [synthMode]);
 
-  function handleProviderChange(nextProvider: LlmProviderId) {
-    setProvider(nextProvider);
-    const matching = (health?.models ?? []).filter(
-      (m) => m.provider === nextProvider
-    );
-    if (matching.length > 0) {
-      setModel(matching[0].id);
-    } else {
-      setModel(
-        nextProvider === "groq" ? "openai/gpt-oss-120b" : "gemini-3.5-flash"
-      );
+  function getModelChoices(mode: SynthesisMode): ModelChoice[] {
+    if (mode === "local") {
+      const names =
+        ollamaInfo.models.length > 0 ? ollamaInfo.models : OLLAMA_FALLBACK_MODELS;
+      return names.map((id) => ({ id, label: "Ollama local" }));
     }
+
+    const providerId = MODE_PROVIDER[mode] as LlmProviderId;
+    const fromHealth: ModelChoice[] = (health?.models ?? [])
+      .filter((m) => m.provider === providerId)
+      .map((m) => ({ id: m.id, label: m.label }));
+    const preferred =
+      mode === "cloud-long" ? GEMINI_LONG_DEFAULT_MODEL : GROQ_FAST_DEFAULT_MODEL;
+    const preferredLabel =
+      mode === "cloud-long" ? "Contexto largo con chunking" : "Respuesta rápida";
+
+    const list = fromHealth.some((m) => m.id === preferred)
+      ? fromHealth
+      : [{ id: preferred, label: preferredLabel }, ...fromHealth];
+    return [
+      ...list.filter((m) => m.id === preferred),
+      ...list.filter((m) => m.id !== preferred),
+    ];
+  }
+
+  const modelChoices = getModelChoices(synthMode);
+  const modelOptions = modelChoices.some((m) => m.id === model)
+    ? modelChoices
+    : [{ id: model, label: "Guardado en esta clase" }, ...modelChoices];
+
+  function handleModeChange(nextMode: SynthesisMode) {
+    setSynthMode(nextMode);
+    const choices = getModelChoices(nextMode);
+    setModel(choices[0]?.id ?? "");
   }
 
   const totalExtractedChars = useMemo(() => {
@@ -412,7 +568,7 @@ export function ClassWorkspace({
       });
       if (!res.ok) return false;
       if (showMessage) {
-        setRawSavedHint("Resumen de Gemini guardado en SQLite.");
+        setRawSavedHint(".md base guardado en SQLite.");
       }
       await loadDetail(true);
       await onClassUpdated();
@@ -436,12 +592,12 @@ export function ClassWorkspace({
   }
 
   async function runSynthesis(
-    overrideProvider?: LlmProviderId,
+    overrideMode?: SynthesisMode,
     overrideModel?: string
   ) {
-    const activeProvider = overrideProvider ?? provider;
+    const activeMode = overrideMode ?? synthMode;
     const activeModel = overrideModel ?? model;
-    if (overrideProvider) setProvider(overrideProvider);
+    if (overrideMode) setSynthMode(overrideMode);
     if (overrideModel) setModel(overrideModel);
 
     setSynthesizing(true);
@@ -452,7 +608,7 @@ export function ClassWorkspace({
         const saved = await saveRawGeminiMd(false);
         if (!saved) {
           setSynthError({
-            message: "No se pudo guardar el resumen de Gemini antes de sintetizar.",
+            message: "No se pudo guardar el .md base antes de sintetizar.",
           });
           return;
         }
@@ -463,7 +619,8 @@ export function ClassWorkspace({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           classId,
-          provider: activeProvider,
+          mode: activeMode,
+          provider: MODE_PROVIDER[activeMode],
           model: activeModel,
         }),
       });
@@ -509,6 +666,16 @@ export function ClassWorkspace({
 
   async function processMediaFile() {
     if (!mediaFile) return;
+
+    if (mediaEngine === "groq" && !health?.env.hasGroqKey) {
+      setMediaError("Falta GROQ_API_KEY en el archivo .env para usar Groq Whisper.");
+      return;
+    }
+    if (mediaEngine === "gemini" && !health?.env.hasGeminiKey) {
+      setMediaError("Falta GEMINI_API_KEY en el archivo .env para usar Gemini.");
+      return;
+    }
+
     if (
       rawGeminiMd.trim() &&
       !window.confirm(
@@ -526,13 +693,14 @@ export function ClassWorkspace({
 
     try {
       const query = new URLSearchParams({
-        provider: mediaProvider,
+        classId: String(classId),
+        engine: mediaEngine,
         fileName: mediaFile.name,
         compress: compressMedia ? "1" : "0",
       });
 
       const result = await uploadMediaWithProgress(
-        `/api/classes/${classId}/media?${query.toString()}`,
+        `/api/transcribe?${query.toString()}`,
         mediaFile,
         {
           onUploadProgress: (percent) => {
@@ -591,7 +759,7 @@ export function ClassWorkspace({
         await onClassUpdated();
         setMediaDone({ characters: finalEvent.characters, parts: finalEvent.parts });
         setRawSavedHint(
-          "Transcripción textual guardada como .md base en SQLite. No se sintetizó automáticamente."
+          "Transcripción literal guardada como .md base en SQLite. No se sintetizó automáticamente."
         );
       }
     } catch (error) {
@@ -613,7 +781,7 @@ export function ClassWorkspace({
     const url = URL.createObjectURL(blob);
     const anchor = document.createElement("a");
     anchor.href = url;
-    anchor.download = `${downloadBaseName || `clase-${classId}`}-base.md`;
+    anchor.download = `${downloadBaseName || `clase-${classId}`}-transcripcion-literal.md`;
     document.body.appendChild(anchor);
     anchor.click();
     anchor.remove();
@@ -645,77 +813,70 @@ export function ClassWorkspace({
   const hasSynthesisInput =
     rawGeminiMd.trim().length > 0 || detail.materials.length > 0;
 
+  const estimatedChunks = Math.max(
+    1,
+    Math.ceil(
+      rawGeminiMd.length /
+        (synthMode === "local" ? LOCAL_CHUNK_CHARS : LONG_CHUNK_CHARS)
+    )
+  );
+
+  const modeStatus = (mode: SynthesisMode): { text: string; ok: boolean } => {
+    if (mode === "local") {
+      if (ollamaInfo.loading) return { text: "Buscando Ollama...", ok: true };
+      return ollamaInfo.available
+        ? { text: "Ollama activo", ok: true }
+        : { text: "Ollama no detectado", ok: false };
+    }
+    if (mode === "cloud-long") {
+      return health?.env.hasGeminiKey
+        ? { text: "Key lista", ok: true }
+        : { text: "Sin API key", ok: false };
+    }
+    return health?.env.hasGroqKey
+      ? { text: "Key lista", ok: true }
+      : { text: "Sin API key", ok: false };
+  };
+
+  const modeIcon = (mode: SynthesisMode) => {
+    if (mode === "local") return <Server className="h-3.5 w-3.5 text-emerald-400" />;
+    if (mode === "cloud-long") return <Cpu className="h-3.5 w-3.5 text-sky-400" />;
+    return <Zap className="h-3.5 w-3.5 text-amber-400" />;
+  };
+
   const renderSynthesisControls = () => (
     <>
-      <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-        {/* Option A: Groq */}
-        <button
-          type="button"
-          onClick={() => handleProviderChange("groq")}
-          className={`rounded-xl border p-4 text-left transition ${
-            provider === "groq"
-              ? "border-emerald-500/60 bg-emerald-500/10"
-              : "border-zinc-800 bg-zinc-950/60 hover:border-zinc-700"
-          }`}
-        >
-          <div className="flex items-center justify-between">
-            <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-zinc-100">
-              <Zap className="h-3.5 w-3.5 text-amber-400" />
-              Opción A · Groq Free Tier (Alta velocidad)
-            </span>
-            <span
-              className={`text-[11px] ${
-                health?.env.hasGroqKey
-                  ? "text-emerald-400"
-                  : "text-red-400"
+      <div className="grid grid-cols-1 gap-3 lg:grid-cols-3">
+        {SYNTHESIS_MODE_META.map((meta) => {
+          const status = modeStatus(meta.mode);
+          return (
+            <button
+              key={meta.mode}
+              type="button"
+              onClick={() => handleModeChange(meta.mode)}
+              className={`rounded-xl border p-4 text-left transition ${
+                synthMode === meta.mode
+                  ? "border-emerald-500/60 bg-emerald-500/10"
+                  : "border-zinc-800 bg-zinc-950/60 hover:border-zinc-700"
               }`}
             >
-              {health?.env.hasGroqKey ? "Key lista" : "Sin API key"}
-            </span>
-          </div>
-          <p className="mt-1.5 text-xs text-zinc-400">
-            Ideal para clases estándar. Soporta{" "}
-            <code className="font-mono text-zinc-300">
-              openai/gpt-oss-120b
-            </code>{" "}
-            y{" "}
-            <code className="font-mono text-zinc-300">
-              qwen/qwen3.8-27b
-            </code>
-            .
-          </p>
-        </button>
-
-        {/* Option B: Gemini */}
-        <button
-          type="button"
-          onClick={() => handleProviderChange("gemini")}
-          className={`rounded-xl border p-4 text-left transition ${
-            provider === "gemini"
-              ? "border-emerald-500/60 bg-emerald-500/10"
-              : "border-zinc-800 bg-zinc-950/60 hover:border-zinc-700"
-          }`}
-        >
-          <div className="flex items-center justify-between">
-            <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-zinc-100">
-              <Cpu className="h-3.5 w-3.5 text-sky-400" />
-              Opción B · Google AI Studio (Contexto largo)
-            </span>
-            <span
-              className={`text-[11px] ${
-                health?.env.hasGeminiKey
-                  ? "text-emerald-400"
-                  : "text-red-400"
-              }`}
-            >
-              {health?.env.hasGeminiKey ? "Key lista" : "Sin API key"}
-            </span>
-          </div>
-          <p className="mt-1.5 text-xs text-zinc-400">
-            Recomendado cuando el resumen + PDFs del campus superan el
-            límite de tokens por minuto de Groq.
-          </p>
-        </button>
+              <div className="flex items-start justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-zinc-100">
+                  {modeIcon(meta.mode)}
+                  {meta.title}
+                </span>
+                <span
+                  className={`shrink-0 text-[11px] ${
+                    status.ok ? "text-emerald-400" : "text-red-400"
+                  }`}
+                >
+                  {status.text}
+                </span>
+              </div>
+              <p className="mt-1.5 text-xs text-zinc-400">{meta.description}</p>
+            </button>
+          );
+        })}
       </div>
 
       {/* Model Selector + Run Button */}
@@ -729,7 +890,7 @@ export function ClassWorkspace({
             onChange={(e) => setModel(e.target.value)}
             className="w-full max-w-sm rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs font-mono text-zinc-100 focus:border-emerald-500 focus:outline-none"
           >
-            {modelsForProvider.map((m) => (
+            {modelOptions.map((m) => (
               <option key={m.id} value={m.id}>
                 {m.id} — {m.label}
               </option>
@@ -757,13 +918,41 @@ export function ClassWorkspace({
         </button>
       </div>
 
-      {provider === "groq" && estimatedTotalTokens > 6500 ? (
+      {synthMode === "local" && !ollamaInfo.loading && !ollamaInfo.available ? (
+        <div className="flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3.5 py-2 text-xs text-amber-200">
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+          <span>
+            No se detectó Ollama en{" "}
+            <code className="font-mono">{ollamaInfo.baseUrl}</code>. Inicialo con{" "}
+            <code className="font-mono">ollama serve</code> y descargá un modelo con{" "}
+            <code className="font-mono">ollama pull llama3.1</code>.
+          </span>
+        </div>
+      ) : null}
+
+      {synthMode === "local" ? (
+        <p className="text-xs text-zinc-500">
+          Sin cuotas ni límite de tokens de nube. El .md se procesa por secciones
+          (~{estimatedChunks} bloque{estimatedChunks === 1 ? "" : "s"}); el tiempo depende de
+          tu hardware.
+        </p>
+      ) : null}
+
+      {synthMode === "cloud-long" ? (
+        <p className="text-xs text-zinc-500">
+          {rawGeminiMd.length > 150_000
+            ? `El .md es extenso: se divide en ~${estimatedChunks} bloques y se ensambla la síntesis completa.`
+            : "Si el .md es muy extenso se divide automáticamente en bloques; si no, se procesa en una sola pasada."}
+        </p>
+      ) : null}
+
+      {synthMode === "cloud-fast" && estimatedTotalTokens > 6500 ? (
         <div className="flex items-center gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3.5 py-2 text-xs text-amber-200">
           <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
           <span>
             El contexto acumulado (~{estimatedTotalTokens.toLocaleString()}{" "}
             tokens) es extenso. Si Groq devuelve límite TPM/429, usa{" "}
-            <strong>Opción B (Gemini)</strong>.
+            <strong>Nube Largo (Gemini)</strong> o el <strong>Modo Local</strong>.
           </span>
         </div>
       ) : null}
@@ -778,17 +967,17 @@ export function ClassWorkspace({
             synthError.code === "PAYLOAD_TOO_LARGE") ? (
             <button
               type="button"
-              onClick={() => runSynthesis("gemini", "gemini-3.5-flash")}
+              onClick={() => runSynthesis("cloud-long", GEMINI_LONG_DEFAULT_MODEL)}
               className="rounded-md bg-sky-500 px-3 py-1.5 text-xs font-medium text-zinc-950 hover:bg-sky-400"
             >
-              Reintentar con Gemini 3.5 Flash
+              Reintentar con Nube Largo (Gemini 2.5 Flash)
             </button>
           ) : null}
         </div>
       ) : null}
       {!hasSynthesisInput ? (
         <p className="text-xs text-zinc-500">
-          Carga o genera el resumen .md base, o ingesta al menos un material del
+          Carga o genera el .md base, o ingesta al menos un material del
           campus, para poder sintetizar.
         </p>
       ) : null}
@@ -856,7 +1045,7 @@ export function ClassWorkspace({
             }`}
           >
             <FileText className="h-3.5 w-3.5" />
-            2. Resumen Gemini
+            2. Transcripción .md
             {rawGeminiMd.trim() ? (
               <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
             ) : null}
@@ -1152,19 +1341,21 @@ export function ClassWorkspace({
             </section>
           ) : null}
 
-          {/* TAB 2: GEMINI RAW SUMMARY */}
+          {/* TAB 2: TRANSCRIPCIÓN LITERAL (.md base) */}
           {activeTab === "gemini" ? (
             <section className="space-y-4">
               <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-5 space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
                     <h2 className="text-sm font-semibold text-zinc-100">
-                      Resumen Base de Gemini (Video de la Clase)
+                      .md Base de la Clase (Transcripción literal)
                     </h2>
                     <p className="text-xs text-zinc-400">
                       Pega el contenido Markdown o sube un archivo{" "}
                       <code className="font-mono text-zinc-300">.md</code>{" "}
-                      generado previamente por Gemini a partir del video.
+                      generado previamente, o transcribí una grabación más abajo. Este
+                      texto es la base de la clase y se mantiene separado de cualquier
+                      resumen.
                     </p>
                   </div>
 
@@ -1209,7 +1400,7 @@ export function ClassWorkspace({
                       className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/20 disabled:opacity-40"
                     >
                       <Download className="h-3.5 w-3.5" />
-                      Descargar .md
+                      Descargar .md (Transcripción literal)
                     </button>
                   </div>
                 </div>
@@ -1229,7 +1420,7 @@ export function ClassWorkspace({
                       setRawSavedHint(null);
                     }}
                     rows={18}
-                    placeholder="# Resumen de la clase...&#10;&#10;Pega o arrastra aquí el archivo .md generado por Gemini..."
+                    placeholder="[00:00] Transcripción literal de la clase...&#10;&#10;Pega o arrastra aquí el archivo .md, o transcribí una grabación más abajo."
                     className="w-full rounded-xl border border-zinc-800 bg-zinc-950 p-4 font-mono text-xs leading-6 text-zinc-100 placeholder:text-zinc-600 focus:border-emerald-500 focus:outline-none"
                     spellCheck={false}
                   />
@@ -1255,15 +1446,16 @@ export function ClassWorkspace({
               <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-5 space-y-4">
                 <div>
                   <h2 className="text-sm font-semibold text-zinc-100">
-                    Sintetizar este .md con la Matriz de Prioridades
+                    Sintetizar este .md con la Matriz de Prioridades (opcional)
                   </h2>
                   <p className="text-xs text-zinc-400">
-                    Cruza el resumen base de arriba + {detail.materials.length}{" "}
+                    Cruza el .md base de arriba + {detail.materials.length}{" "}
                     materiales del campus aplicando{" "}
                     <code className="font-mono text-zinc-300">
                       config/priorities.md
                     </code>
-                    . El resultado se abre en la pestaña 3.
+                    . El resultado se abre en la pestaña 3 y la transcripción literal
+                    queda intacta.
                   </p>
                 </div>
                 {renderSynthesisControls()}
@@ -1276,8 +1468,8 @@ export function ClassWorkspace({
                     Procesamiento de Grabaciones
                   </h2>
                   <p className="text-xs text-zinc-400">
-                    Transcribe grabaciones de clases a un .md textual (sin resumir) con
-                    Gemini o Groq. La síntesis es un paso aparte.
+                    Transcribe grabaciones de clases a un .md literal, palabra por palabra
+                    (sin resumir). La síntesis es un paso aparte y manual.
                   </p>
                 </div>
 
@@ -1288,16 +1480,17 @@ export function ClassWorkspace({
                     const file = e.dataTransfer.files?.[0];
                     if (file) selectMediaFile(file);
                   }}
-                  className="rounded-xl border border-dashed border-zinc-700 bg-zinc-950/70 p-4"
+                  className="mt-3 rounded-xl border border-dashed border-zinc-700 bg-zinc-950/70 p-4"
                 >
                   <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
                     <div className="space-y-2">
                       <p className="text-xs font-medium text-zinc-200">
-                        Transcribir grabación completa a .md textual
+                        Transcribir grabación completa a .md literal
                       </p>
                       <p className="text-[11px] text-zinc-500">
                         Arrastra un .mp3/.mp4 o selecciónalo. Transcripción literal y
-                        completa con marcas de tiempo [mm:ss], sin resumir ni omitir.
+                        completa con marcas de tiempo [mm:ss]; prohibido resumir,
+                        parafrasear u omitir.
                       </p>
                       <input
                         ref={mediaInputRef}
@@ -1321,22 +1514,23 @@ export function ClassWorkspace({
 
                     <div className="flex flex-wrap items-end gap-2">
                       <label className="space-y-1 text-xs text-zinc-400">
-                        <span>Modelo de procesamiento</span>
+                        <span>Motor de transcripción</span>
                         <select
-                          value={mediaProvider}
+                          value={mediaEngine}
                           disabled={mediaProcessing}
                           onChange={(e) => {
-                            setMediaProvider(e.target.value as "gemini" | "groq");
+                            setMediaEngine(e.target.value as MediaEngine);
                             setMediaError(null);
                           }}
                           className="block rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs text-zinc-100"
                         >
-                          <option value="gemini">
-                            Gemini · MP4/MP3 · transcripción literal · 65.536 tokens
-                          </option>
-                          <option value="groq">
-                            Groq · Whisper large-v3-turbo · solo audio (sin LLM)
-                          </option>
+                          {(Object.keys(MEDIA_ENGINE_META) as MediaEngine[]).map(
+                            (engine) => (
+                              <option key={engine} value={engine}>
+                                {MEDIA_ENGINE_META[engine].label}
+                              </option>
+                            )
+                          )}
                         </select>
                       </label>
                       <button
@@ -1355,6 +1549,10 @@ export function ClassWorkspace({
                     </div>
                   </div>
 
+                  <p className="mt-2 text-[11px] text-zinc-500">
+                    {MEDIA_ENGINE_META[mediaEngine].description}
+                  </p>
+
                   <label className="mt-3 inline-flex cursor-pointer items-start gap-2 text-xs text-zinc-300">
                     <input
                       type="checkbox"
@@ -1368,10 +1566,11 @@ export function ClassWorkspace({
                       para clases largas)
                     </span>
                   </label>
-                  {mediaProvider === "groq" ? (
+                  {compressMedia &&
+                  (mediaEngine === "whisper-small" || mediaEngine === "whisper-base") ? (
                     <p className="mt-1.5 text-[11px] text-zinc-500">
-                      Groq transcribe solo el audio: no captura lo escrito en el pizarrón
-                      ni las diapositivas (para eso usa Gemini con un .mp4).
+                      Whisper Local decodifica el audio original directamente, así que
+                      no recomprime (evita una segunda pérdida de calidad).
                     </p>
                   ) : null}
 
@@ -1403,9 +1602,10 @@ export function ClassWorkspace({
                   {mediaDone ? (
                     <div className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-200">
                       <span>
-                        Transcripción textual lista (
+                        Transcripción literal lista (
                         {mediaDone.characters.toLocaleString()} caracteres) y guardada como
-                        .md base. No se sintetizó: decidí si la dejás así o la sintetizás.
+                        .md base. No se sintetizó nada: decidí si te quedás con la
+                        transcripción o avanzás manualmente a la Fase 3.
                       </span>
                       <div className="flex flex-wrap items-center gap-2">
                         <button
@@ -1414,7 +1614,7 @@ export function ClassWorkspace({
                           className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/20"
                         >
                           <Download className="h-3.5 w-3.5" />
-                          Descargar .md
+                          Descargar .md (Transcripción literal)
                         </button>
                         <button
                           type="button"
@@ -1422,7 +1622,7 @@ export function ClassWorkspace({
                           className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-1.5 text-xs font-medium text-emerald-100 hover:bg-emerald-500/20"
                         >
                           <Sparkles className="h-3.5 w-3.5" />
-                          Ir a sintetizar (opción 3)
+                          Ir a sintetizar (Fase 3, opcional)
                         </button>
                       </div>
                     </div>
@@ -1440,15 +1640,15 @@ export function ClassWorkspace({
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <h2 className="text-sm font-semibold text-zinc-100">
-                      Enrutador Multi-LLM Gratuito ($0)
+                      Síntesis con Matriz de Prioridades (Fase 3, opcional)
                     </h2>
                     <p className="text-xs text-zinc-400">
                       Cruza los {detail.materials.length} materiales del campus +
-                      resumen de Gemini aplicando{" "}
+                      el .md base aplicando{" "}
                       <code className="font-mono text-zinc-300">
                         config/priorities.md
                       </code>
-                      .
+                      . Elegí el modo según la extensión de la clase.
                     </p>
                   </div>
                 </div>
@@ -1470,7 +1670,7 @@ export function ClassWorkspace({
               ) : (
                 <div className="rounded-xl border border-dashed border-zinc-800 p-10 text-center text-xs text-zinc-500">
                   Aún no se generó el documento sintetizado. Selecciona un
-                  proveedor arriba y haz clic en{" "}
+                  modo arriba y haz clic en{" "}
                   <strong className="text-zinc-300">
                     Sintetizar con Prioridades
                   </strong>
